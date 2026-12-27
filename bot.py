@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import google.generativeai as genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
@@ -30,6 +31,7 @@ genai.configure(api_key=GEMINI_API_KEY)
 model = genai.GenerativeModel("gemini-1.5-flash")
 
 DB_FILE = Path("bot.db")
+IRAN_TZ = ZoneInfo("Asia/Tehran")
 
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 
@@ -89,16 +91,26 @@ def add_log_db(data):
 
 def get_logs(chat_id=None):
     conn = sqlite3.connect(DB_FILE)
-    columns = (
-        "created_at, full_name, user_id, message, word, source, "
-        "chat_title, chat_id, username, message_id"
-    )
-    query = f"SELECT {columns} FROM logs"
+    query = """
+        WITH user_totals AS (
+            SELECT user_id, COUNT(*) AS message_count
+            FROM (
+                SELECT DISTINCT user_id, chat_id, message_id
+                FROM logs
+                WHERE user_id IS NOT NULL
+            )
+            GROUP BY user_id
+        )
+        SELECT logs.created_at, logs.full_name, logs.user_id, logs.message,
+               logs.word, logs.source, logs.chat_title, logs.chat_id,
+               logs.username, logs.message_id, user_totals.message_count
+        FROM logs LEFT JOIN user_totals ON logs.user_id = user_totals.user_id
+    """
     params = ()
     if chat_id is not None:
-        query += " WHERE chat_id = ?"
+        query += " WHERE logs.chat_id = ?"
         params = (chat_id,)
-    rows = conn.execute(query + " ORDER BY id DESC", params).fetchall()
+    rows = conn.execute(query + " ORDER BY logs.id DESC", params).fetchall()
     conn.close()
     return rows
 
@@ -337,12 +349,18 @@ async def show_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("هنوز گزارشی ثبت نشده.")
         return
 
-    for created, name, uid, msg, word, source, title, gid, username, mid in logs:
-        registered_at = created[:19].replace("T", " ")
-        if created.endswith("+00:00"):
-            registered_at += " (UTC)"
+    for log in logs:
+        created, name, uid, msg, word, source, title, gid, username, mid, message_count = log
+        registered = datetime.fromisoformat(created)
+        if registered.tzinfo is None:
+            # Older records were written using the server clock without an offset.
+            registered_at = registered.strftime("%Y-%m-%d %H:%M:%S") + " (زمان قدیمی سرور)"
+        else:
+            registered_at = registered.astimezone(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            registered_at += " (به وقت ایران)"
         username_text = f"@{username}" if username else "ندارد"
         user_id_text = str(uid) if uid is not None else "در دسترس نیست"
+        count_text = str(message_count) if message_count is not None else "در دسترس نیست"
         report = (
             f"🛡 گزارش پیام حساس\n\n"
             f"👥 گروه: {title or 'بدون عنوان'}\n"
@@ -350,8 +368,9 @@ async def show_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👤 نام کامل: {name or 'نامشخص'}\n"
             f"🔹 نام کاربری: {username_text}\n"
             f"🆔 آیدی عددی فرستنده: {user_id_text}\n"
+            f"📊 تعداد کل پیام‌های گزارش‌شده: {count_text}\n"
             f"🕒 زمان ثبت: {registered_at}\n"
-            f"🔢 شمارهٔ پیام: {mid}\n\n"
+            "\n"
             f"🔍 دلیل تشخیص: {word[:250]}\n"
             f"⚙️ روش تشخیص: {source}\n\n"
             f"📝 متن پیام:\n"
@@ -367,7 +386,7 @@ async def show_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         parts = [msg[i:i + 1200] for i in range(0, len(msg), 1200)] or [""]
         for index, part in enumerate(parts):
-            header = report if index == 0 else f"📝 ادامهٔ پیام {mid}\n"
+            header = report if index == 0 else "📝 ادامهٔ پیام\n"
             while True:
                 try:
                     await update.message.reply_text(
