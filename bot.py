@@ -2,7 +2,9 @@ import asyncio
 import sqlite3
 import logging
 import re
+from collections import Counter
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1043,7 +1045,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data.split("_")
     action = data[0]
 
-    if action == "ignore":
+    if action == "details":
+        gid = int(data[2]) or None
+        logs = get_logs(gid)
+        if data[1] != "all":
+            uid = int(data[1]) or None
+            logs = [log for log in logs if log[2] == uid]
+        if not logs:
+            await query.message.reply_text("گزارشی برای این فرستنده پیدا نشد.")
+            return
+        await send_log_details(query.message, logs)
+    elif action == "ignore":
         await query.edit_message_text(query.message.text + "\n\n✅ نادیده گرفته شد")
     elif action == "delete":
         try:
@@ -1175,15 +1187,101 @@ async def show_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("هنوز گزارشی ثبت نشده.")
         return
 
+    report = build_combined_report(logs)
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "🛠 مدیریت پیام‌ها", callback_data=f"details_all_{chat_id or 0}"
+    )]])
+    if len(report.encode("utf-16-le")) // 2 <= 4096:
+        await send_report(update.message, report, markup)
+    else:
+        await update.message.reply_document(
+            document=BytesIO(report.encode("utf-8-sig")),
+            filename="reports.txt",
+            caption="📋 گزارش کامل همهٔ فرستنده‌ها",
+            reply_markup=markup,
+        )
+
+
+def build_combined_report(logs):
+    sections = ["📋 گزارش پیام‌های حساس"]
+    for entries in group_reports(logs).values():
+        created, name, uid, _, _, _, _, _, username, _, _ = entries[0]
+        if uid is None:
+            identity_lines = ["👥 پیام‌های بدون آیدی شخصی", "آیدی عددی: در دسترس نیست"]
+        else:
+            profile = f"https://t.me/{username}" if username else f"tg://user?id={uid}"
+            username_text = f"@{username}" if username else "ندارد"
+            identity_lines = [
+                f"👤 نام کامل: {name or 'نامشخص'}",
+                f"نام کاربری: {username_text}",
+                f"آیدی عددی: {uid}",
+                f"لینک پروفایل: {profile}",
+            ]
+
+        reasons = Counter((log[4], log[5]) for log in entries)
+        reason_lines = [
+            f"• {word or 'نامشخص'} | {source or 'نامشخص'} — {count} پیام"
+            for (word, source), count in reasons.most_common()
+        ]
+        header = "\n".join([
+            *identity_lines,
+            f"📊 تعداد پیام‌های گزارش‌شده: {len(entries)}",
+            f"🕒 آخرین ثبت: {format_log_time(created)}",
+            "🔎 تعداد پیام‌ها به تفکیک دلیل شناسایی",
+            *reason_lines,
+        ])
+        message_blocks = []
+        for log in entries:
+            logged_at, _, _, msg, word, source, title, gid, _, _, _ = log
+            message_blocks.append(
+                "📝 متن پیام\n"
+                f"👥 گروه: {title or 'بدون عنوان'} | آیدی گروه: {gid}\n"
+                f"🕒 ثبت: {format_log_time(logged_at)}\n"
+                f"🔎 دلیل: {word or 'نامشخص'} | روش: {source or 'نامشخص'}\n"
+                f"{msg}"
+            )
+        sections.append("\n\n".join([header, *message_blocks]))
+
+    return "\n\n━━━━━━━━━━\n\n".join(sections)
+
+
+def group_reports(logs):
+    grouped = {}
+    seen = set()
+    for log in logs:
+        uid, gid, mid = log[2], log[7], log[9]
+        message_key = (gid, mid)
+        if message_key in seen:
+            continue
+        seen.add(message_key)
+        key = ("user", uid) if uid is not None else ("anonymous", gid)
+        grouped.setdefault(key, []).append(log)
+    return grouped
+
+
+def format_log_time(created):
+    registered = datetime.fromisoformat(created)
+    if registered.tzinfo is None:
+        return registered.strftime("%Y-%m-%d %H:%M:%S") + " (زمان قدیمی سرور)"
+    return registered.astimezone(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S") + " (به وقت ایران)"
+
+
+async def send_report(message, text, markup):
+    while True:
+        try:
+            await message.reply_text(text, reply_markup=markup, disable_web_page_preview=True)
+            return
+        except RetryAfter as error:
+            delay = error.retry_after
+            if hasattr(delay, "total_seconds"):
+                delay = delay.total_seconds()
+            await asyncio.sleep(delay + 1)
+
+
+async def send_log_details(message, logs):
     for log in logs:
         created, name, uid, msg, word, source, title, gid, username, mid, message_count = log
-        registered = datetime.fromisoformat(created)
-        if registered.tzinfo is None:
-            # Older records were written using the server clock without an offset.
-            registered_at = registered.strftime("%Y-%m-%d %H:%M:%S") + " (زمان قدیمی سرور)"
-        else:
-            registered_at = registered.astimezone(IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-            registered_at += " (به وقت ایران)"
+        registered_at = format_log_time(created)
         username_text = f"@{username}" if username else "ندارد"
         user_id_text = str(uid) if uid is not None else "در دسترس نیست"
         count_text = str(message_count) if message_count is not None else "در دسترس نیست"
@@ -1213,19 +1311,10 @@ async def show_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = [msg[i:i + 1200] for i in range(0, len(msg), 1200)] or [""]
         for index, part in enumerate(parts):
             header = report if index == 0 else "📝 ادامهٔ پیام\n"
-            while True:
-                try:
-                    await update.message.reply_text(
-                        header + part,
-                        reply_markup=InlineKeyboardMarkup(buttons) if index == 0 else None,
-                        disable_web_page_preview=True,
-                    )
-                    break
-                except RetryAfter as error:
-                    delay = error.retry_after
-                    if hasattr(delay, "total_seconds"):
-                        delay = delay.total_seconds()
-                    await asyncio.sleep(delay + 1)
+            await send_report(
+                message, header + part,
+                InlineKeyboardMarkup(buttons) if index == 0 else None,
+            )
 
 
 def main():
