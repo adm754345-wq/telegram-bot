@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import google.generativeai as genai
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.ext import (
     Application,
     MessageHandler,
@@ -230,10 +230,65 @@ async def track_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             pass
 
+ADMIN_MENU = ReplyKeyboardMarkup(
+    [
+        ["➕ افزودن کلمهٔ حساس", "➖ حذف کلمهٔ حساس"],
+        ["📝 فهرست کلمات حساس", "👥 گروه‌ها"],
+        ["📋 گزارش‌های اخیر", "↩️ لغو"],
+    ],
+    resize_keyboard=True,
+)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
-    await update.message.reply_text("ربات فعال است.\n\nدستورات:\n/addword\n/delword\n/listwords\n/groups\n/logs")
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("برای باز کردن پنل مدیریت، به چت خصوصی ربات برو.")
+        return
+
+    context.user_data.pop("word_action", None)
+    await update.message.reply_text(
+        "🛡 پنل مدیریت نگهبان گروه\nاز دکمه‌های پایین استفاده کن.",
+        reply_markup=ADMIN_MENU,
+    )
+
+
+async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    text = message.text.strip()
+    if text == "➕ افزودن کلمهٔ حساس":
+        context.user_data["word_action"] = "add"
+        await message.reply_text("چه کلمه یا عبارتی اضافه کنم؟")
+        return
+    if text == "➖ حذف کلمهٔ حساس":
+        context.user_data["word_action"] = "delete"
+        await message.reply_text("کدام کلمه یا عبارت را حذف کنم؟")
+        return
+
+    menu_actions = {
+        "📝 فهرست کلمات حساس": list_words,
+        "👥 گروه‌ها": list_groups,
+        "📋 گزارش‌های اخیر": show_logs,
+    }
+    if text in menu_actions:
+        context.user_data.pop("word_action", None)
+        context.args = []
+        await menu_actions[text](update, context)
+        return
+    if text == "↩️ لغو":
+        context.user_data.pop("word_action", None)
+        await message.reply_text("عملیات لغو شد.")
+        return
+
+    action = context.user_data.get("word_action")
+    if action and text:
+        context.args = [text]
+        await (add_word if action == "add" else del_word)(update, context)
+        context.user_data.pop("word_action", None)
+    elif action:
+        await message.reply_text("یک کلمه یا عبارت بفرست.")
+
 
 async def add_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID: return
@@ -254,7 +309,9 @@ async def del_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def list_words(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID: return
     words = get_words()
-    await update.message.reply_text("📋 کلمات:\n" + "\n".join(f"• {w}" for w in sorted(words)))
+    if not words:
+        return await update.message.reply_text("هنوز کلمه‌ای به فهرست اضافه نکردی.")
+    await update.message.reply_text("📋 کلمات حساس:\n" + "\n".join(f"• {w}" for w in sorted(words)))
 
 async def list_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID: return
@@ -271,8 +328,8 @@ async def show_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = int(context.args[0]) if context.args else None
     logs = get_logs(8, chat_id)
     if not logs:
-        return await update.message.reply_text("لاگی نیست")
-    text = "📜 لاگ‌ها:\n\n"
+        return await update.message.reply_text("هنوز گزارشی ثبت نشده.")
+    text = "📋 گزارش‌های اخیر:\n\n"
     for created, name, uid, msg, word, source, title in logs:
         text += f"📍 {title}\n👤 {name}\n📝 {msg[:50]}...\n🔍 {word} | {source}\n{'─'*20}\n"
     await update.message.reply_text(text)
@@ -287,6 +344,10 @@ def main():
     app.add_handler(CommandHandler("listwords", list_words))
     app.add_handler(CommandHandler("groups", list_groups))
     app.add_handler(CommandHandler("logs", show_logs))
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.User(user_id=ADMIN_ID) & filters.TEXT & ~filters.COMMAND,
+        handle_admin_menu,
+    ))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check_message))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(ChatMemberHandler(track_group, ChatMemberHandler.MY_CHAT_MEMBER))
