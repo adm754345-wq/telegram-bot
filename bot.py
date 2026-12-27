@@ -1,11 +1,13 @@
+import asyncio
 import sqlite3
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import google.generativeai as genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application,
     MessageHandler,
@@ -81,18 +83,22 @@ def add_log_db(data):
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (data["chat_id"], data["chat_title"], data["user_id"], data["full_name"],
          data["username"], data["message"], data["word"], data["source"],
-         data["message_id"], datetime.now().isoformat()))
+         data["message_id"], datetime.now(timezone.utc).isoformat(timespec="seconds")))
     conn.commit()
     conn.close()
 
-def get_logs(limit=10, chat_id=None):
+def get_logs(chat_id=None):
     conn = sqlite3.connect(DB_FILE)
-    if chat_id:
-        rows = conn.execute("""SELECT created_at, full_name, user_id, message, word, source, chat_title 
-                               FROM logs WHERE chat_id = ? ORDER BY id DESC LIMIT ?""", (chat_id, limit)).fetchall()
-    else:
-        rows = conn.execute("""SELECT created_at, full_name, user_id, message, word, source, chat_title 
-                               FROM logs ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
+    columns = (
+        "created_at, full_name, user_id, message, word, source, "
+        "chat_title, chat_id, username, message_id"
+    )
+    query = f"SELECT {columns} FROM logs"
+    params = ()
+    if chat_id is not None:
+        query += " WHERE chat_id = ?"
+        params = (chat_id,)
+    rows = conn.execute(query + " ORDER BY id DESC", params).fetchall()
     conn.close()
     return rows
 
@@ -112,6 +118,17 @@ def contains_sensitive_word(text, words):
         if word.lower() in normalized:
             return word
     return None
+
+ADDRESS_WORDS = (
+    "خیابان", "خیابون", "کوچه", "میدان", "میدون", "بلوار", "پلاک",
+    "طبقه", "واحد", "آدرس", "ادرس", "نشانی", "بن بست", "بنبست",
+    "چهارراه", "چهار راه", "فلکه", "تقاطع", "بزرگراه", "اتوبان",
+    "محله", "جنب", "کد پستی", "کدپستی",
+)
+ADDRESS_PATTERN = re.compile(
+    r"(?<!\w)(" + "|".join(map(re.escape, ADDRESS_WORDS)) + r")(?!\w)"
+)
+
 
 async def check_with_gemini(text: str) -> bool:
     prompt = f"""
@@ -154,72 +171,54 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     found_word = contains_sensitive_word(text, words)
     source = None
 
+    address_text = normalize_text(text).translate(str.maketrans("يك‐‑–-", "یک    "))
+    address_words = list(dict.fromkeys(ADDRESS_PATTERN.findall(address_text)))
+
     if found_word:
         source = "کلمه کلیدی"
+    elif address_words:
+        found_word = "واژه‌های مرتبط با آدرس: " + "، ".join(address_words)
+        source = "کلمه کلیدی"
+    elif await check_with_gemini(text):
+        found_word = "تشخیص هوش مصنوعی"
+        source = "Gemini"
     else:
-        is_bad = await check_with_gemini(text)
-        if is_bad:
-            found_word = "تشخیص هوش مصنوعی"
-            source = "Gemini"
-        else:
-            return
+        return
 
-    user_info = (
-        f"⚠️ پیام مشکوک شناسایی شد\n\n"
-        f"📍 گروه: {chat.title}\n"
-        f"🆔 آیدی گروه: {chat.id}\n\n"
-        f"👤 کاربر:\n"
-        f"• نام: {user.full_name}\n"
-        f"• یوزرنیم: @{user.username if user.username else 'ندارد'}\n"
-        f"• آیدی: {user.id}\n"
-        f"• لینک: [پروفایل](tg://user?id={user.id})\n\n"
-        f"📝 پیام:\n{text}\n\n"
-        f"🔍 دلیل: {found_word}\n"
-        f"🤖 منبع: {source}"
-    )
-
+    sender_chat = update.message.sender_chat
     add_log_db({
-        "chat_id": chat.id, "chat_title": chat.title, "user_id": user.id,
-        "full_name": user.full_name, "username": user.username,
+        "chat_id": chat.id, "chat_title": chat.title,
+        "user_id": user.id if user and not sender_chat else None,
+        "full_name": sender_chat.title if sender_chat else user.full_name if user else "نامشخص",
+        "username": sender_chat.username if sender_chat else user.username if user else None,
         "message": text, "word": found_word, "source": source,
-        "message_id": update.message.message_id
+        "message_id": update.message.message_id,
     })
 
-    keyboard = [[
-        InlineKeyboardButton("✅ نادیده بگیر", callback_data=f"ignore_{update.message.message_id}_{chat.id}"),
-        InlineKeyboardButton("🗑 پاک کردن", callback_data=f"delete_{update.message.message_id}_{chat.id}")
-    ], [
-        InlineKeyboardButton("🚫 بن کردن", callback_data=f"ban_{user.id}_{chat.id}")
-    ]]
-
-    await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=user_info,
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-        disable_web_page_preview=True
-    )
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query.from_user.id != ADMIN_ID or update.effective_chat.type != "private":
+        await query.answer("این گزینه فقط برای مدیر ربات است.", show_alert=True)
+        return
     await query.answer()
     data = query.data.split("_")
     action = data[0]
 
     if action == "ignore":
-        await query.edit_message_text(query.message.text + "\n\n✅ نادیده گرفته شد", parse_mode="Markdown")
+        await query.edit_message_text(query.message.text + "\n\n✅ نادیده گرفته شد")
     elif action == "delete":
         try:
             await context.bot.delete_message(chat_id=int(data[2]), message_id=int(data[1]))
-            await query.edit_message_text(query.message.text + "\n\n🗑 پیام پاک شد", parse_mode="Markdown")
+            await query.edit_message_text(query.message.text + "\n\n🗑 پیام پاک شد")
         except Exception as e:
-            await query.edit_message_text(query.message.text + f"\n\n❌ خطا: {e}", parse_mode="Markdown")
+            await query.edit_message_text(query.message.text + f"\n\n❌ خطا: {e}")
     elif action == "ban":
         try:
             await context.bot.ban_chat_member(chat_id=int(data[2]), user_id=int(data[1]))
-            await query.edit_message_text(query.message.text + "\n\n🚫 کاربر بن شد", parse_mode="Markdown")
+            await query.edit_message_text(query.message.text + "\n\n🚫 کاربر بن شد")
         except Exception as e:
-            await query.edit_message_text(query.message.text + f"\n\n❌ خطا: {e}", parse_mode="Markdown")
+            await query.edit_message_text(query.message.text + f"\n\n❌ خطا: {e}")
 async def track_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     result = update.my_chat_member
     if result.new_chat_member.status in ["member", "administrator"]:
@@ -324,15 +323,65 @@ async def list_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="Markdown")
 
 async def show_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID: return
-    chat_id = int(context.args[0]) if context.args else None
-    logs = get_logs(8, chat_id)
+    if update.effective_user.id != ADMIN_ID or update.effective_chat.type != "private":
+        return
+
+    try:
+        chat_id = int(context.args[0]) if context.args else None
+    except ValueError:
+        await update.message.reply_text("آیدی گروه را به‌صورت عددی وارد کن.")
+        return
+
+    logs = get_logs(chat_id)
     if not logs:
-        return await update.message.reply_text("هنوز گزارشی ثبت نشده.")
-    text = "📋 گزارش‌های اخیر:\n\n"
-    for created, name, uid, msg, word, source, title in logs:
-        text += f"📍 {title}\n👤 {name}\n📝 {msg[:50]}...\n🔍 {word} | {source}\n{'─'*20}\n"
-    await update.message.reply_text(text)
+        await update.message.reply_text("هنوز گزارشی ثبت نشده.")
+        return
+
+    for created, name, uid, msg, word, source, title, gid, username, mid in logs:
+        registered_at = created[:19].replace("T", " ")
+        if created.endswith("+00:00"):
+            registered_at += " (UTC)"
+        username_text = f"@{username}" if username else "ندارد"
+        user_id_text = str(uid) if uid is not None else "در دسترس نیست"
+        report = (
+            f"🛡 گزارش پیام حساس\n\n"
+            f"👥 گروه: {title or 'بدون عنوان'}\n"
+            f"🆔 آیدی گروه: {gid}\n"
+            f"👤 نام کامل: {name or 'نامشخص'}\n"
+            f"🔹 نام کاربری: {username_text}\n"
+            f"🆔 آیدی عددی فرستنده: {user_id_text}\n"
+            f"🕒 زمان ثبت: {registered_at}\n"
+            f"🔢 شمارهٔ پیام: {mid}\n\n"
+            f"🔍 دلیل تشخیص: {word[:250]}\n"
+            f"⚙️ روش تشخیص: {source}\n\n"
+            f"📝 متن پیام:\n"
+        )
+        buttons = [[InlineKeyboardButton("🗑 حذف پیام", callback_data=f"delete_{mid}_{gid}")]]
+        if uid is not None:
+            buttons[0].append(
+                InlineKeyboardButton("🚫 مسدود کردن عضو", callback_data=f"ban_{uid}_{gid}")
+            )
+        if uid is not None:
+            profile_url = f"https://t.me/{username}" if username else f"tg://user?id={uid}"
+            buttons.insert(0, [InlineKeyboardButton("👤 باز کردن پروفایل", url=profile_url)])
+
+        parts = [msg[i:i + 1200] for i in range(0, len(msg), 1200)] or [""]
+        for index, part in enumerate(parts):
+            header = report if index == 0 else f"📝 ادامهٔ پیام {mid}\n"
+            while True:
+                try:
+                    await update.message.reply_text(
+                        header + part,
+                        reply_markup=InlineKeyboardMarkup(buttons) if index == 0 else None,
+                        disable_web_page_preview=True,
+                    )
+                    break
+                except RetryAfter as error:
+                    delay = error.retry_after
+                    if hasattr(delay, "total_seconds"):
+                        delay = delay.total_seconds()
+                    await asyncio.sleep(delay + 1)
+
 
 def main():
     init_db()
@@ -348,7 +397,7 @@ def main():
         filters.ChatType.PRIVATE & filters.User(user_id=ADMIN_ID) & filters.TEXT & ~filters.COMMAND,
         handle_admin_menu,
     ))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check_message))
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND, check_message))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(ChatMemberHandler(track_group, ChatMemberHandler.MY_CHAT_MEMBER))
 
