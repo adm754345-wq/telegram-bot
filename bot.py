@@ -287,7 +287,7 @@ def main():
     app.add_handler(CommandHandler("listwords", list_words))
     app.add_handler(CommandHandler("groups", list_groups))
     app.add_handler(CommandHandler("logs", show_logs))
-    app.add_handler(MessageHandler(filters.TEXT & \~filters.COMMAND, check_message))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check_message))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(ChatMemberHandler(track_group, ChatMemberHandler.MY_CHAT_MEMBER))
 
