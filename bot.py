@@ -959,6 +959,18 @@ GATHERING_PATTERN = re.compile(
 )
 
 
+CALL_PATTERN = re.compile(r"(?<!\w)(?:فراخوان|فراخان)(?!\w)")
+
+
+TIME_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+TIME_PATTERN = re.compile(
+    r"(?<!\w)ساعت(?!\w)(?:\s+(?:[01]?[0-9]|2[0-3])"
+    r"(?::[0-5][0-9](?::[0-5][0-9])?)?(?![\w:]))?"
+    r"|(?<![\w:])(?:[01]?[0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9])?(?![\w:])"
+)
+
+
 async def check_with_gemini(text: str) -> bool:
     prompt = f"""
 تو یک سیستم نظارتی بسیار سخت‌گیر برای گروه تلگرام هستی.
@@ -1008,13 +1020,26 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     address_words = list(dict.fromkeys(ADDRESS_PATTERN.findall(address_text)))
 
     gathering = GATHERING_PATTERN.search(address_text)
-    if found_word:
+    call = CALL_PATTERN.search(address_text)
+    mentioned_time = TIME_PATTERN.search(address_text.translate(TIME_DIGITS))
+    if gathering or call or mentioned_time:
+        reasons = []
+        if found_word:
+            reasons.append("کلمهٔ حساس: " + found_word)
+        if gathering:
+            reasons.append("عبارت دعوت به تجمع: " + gathering.group())
+        elif call:
+            reasons.append("واژهٔ شناسایی‌شده: " + call.group())
+        if mentioned_time:
+            start, end = mentioned_time.span()
+            reasons.append("ساعت یا زمان در متن: " + address_text[start:end])
+        if gathering or call:
+            places = list(dict.fromkeys(NEIGHBORHOOD_PATTERN.findall(address_text)))
+            if places:
+                reasons.append("نام محله یا منطقه در متن: " + "، ".join(places))
+        found_word = " | ".join(reasons)
         source = "کلمه کلیدی"
-    elif gathering:
-        found_word = "عبارت دعوت به تجمع: " + gathering.group()
-        places = list(dict.fromkeys(NEIGHBORHOOD_PATTERN.findall(address_text)))
-        if places:
-            found_word += " | نام محله یا منطقه در متن: " + "، ".join(places)
+    elif found_word:
         source = "کلمه کلیدی"
     elif address_words:
         found_word = "واژه‌های مرتبط با آدرس: " + "، ".join(address_words)
