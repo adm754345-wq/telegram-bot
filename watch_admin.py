@@ -99,6 +99,18 @@ async def telegram_call(method, *args, **kwargs):
             await asyncio.sleep((delay.total_seconds() if hasattr(delay, "total_seconds") else delay) + 1)
 
 
+async def read_membership(bot, chat_id, user_id):
+    try:
+        member = await telegram_call(bot.get_chat_member, chat_id, user_id)
+    except TelegramError:
+        return None, "قابل تأیید نیست"
+
+    active = member.status in {"creator", "administrator", "member"}
+    if member.status == "restricted":
+        active = getattr(member, "is_member", False)
+    return member, "عضو است" if active else "عضو نیست"
+
+
 class WatchAdmin:
     def __init__(self, db_file, admin_id):
         self.db_file = db_file
@@ -157,6 +169,7 @@ class WatchAdmin:
         app.add_handler(CommandHandler("watchgroups", self.select_groups, filters=private_admin))
         app.add_handler(CommandHandler("watchoff", self.stop_group, filters=private_admin))
         app.add_handler(CommandHandler("watchscan", self.scan, filters=private_admin))
+        app.add_handler(CommandHandler("watchid", self.check_user, filters=private_admin))
         app.add_handler(CommandHandler("watchreport", self.report, filters=private_admin))
         app.add_handler(CommandHandler("purge", self.purge, filters=private_admin))
         app.add_handler(MessageHandler(private_admin & filters.Document.ALL, self.import_xlsx))
@@ -266,6 +279,44 @@ class WatchAdmin:
                 conn.execute("UPDATE watched_users SET full_name=?, username=? WHERE user_id=?",
                              (user.full_name, user.username, user.id))
 
+    async def check_user(self, update, context):
+        if not self.is_admin(update):
+            return
+        message = update.effective_message
+        args = context.args or []
+        digits = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+        raw = args[0].translate(digits) if len(args) == 1 else ""
+        if not re.fullmatch(r"[0-9]{1,16}", raw) or not 0 < int(raw) < 2**52:
+            await message.reply_text("یک آیدی عددی معتبر بفرست. مثال: /watchid 123456789")
+            return
+        with self.db() as conn:
+            groups = conn.execute("""
+                SELECT w.chat_id, COALESCE(g.title, '') AS title
+                FROM watch_groups w LEFT JOIN groups g USING(chat_id)
+                ORDER BY w.chat_id
+                """).fetchall()
+        if not groups:
+            await message.reply_text("اول با دکمهٔ «انتخاب گروه‌ها» یک گروه فعال کن.")
+            return
+
+        uid = int(raw)
+        found_user = None
+        lines = []
+        for index, (gid, title) in enumerate(groups):
+            if index:
+                await asyncio.sleep(SCAN_INTERVAL)
+            member, status = await read_membership(context.bot, gid, uid)
+            if member:
+                found_user = member.user
+            lines.append(f"• {title[:100] or 'گروه'} ({gid}) — {status}")
+
+        result = [f"🔍 آیدی عددی: {uid}"]
+        if found_user:
+            result.append(f"نام: {found_user.full_name}")
+            if found_user.username:
+                result.append(f"نام کاربری: @{found_user.username}")
+        await telegram_call(message.reply_text, "\n".join([*result, "", *lines]))
+
     async def scan(self, update, context):
         message = update.effective_message
         if self.scan_task and not self.scan_task.done():
@@ -287,15 +338,11 @@ class WatchAdmin:
         failures = 0
         for gid in groups:
             for uid in users:
-                member = None
-                try:
-                    member = await telegram_call(bot.get_chat_member, gid, uid)
-                    active = member.status in {"creator", "administrator", "member"}
-                    active |= member.status == "restricted" and getattr(member, "is_member", False)
-                    status = "عضو" if active else "عضو نیست"
-                except TelegramError:
+                member, status = await read_membership(bot, gid, uid)
+                if member is None:
                     failures += 1
-                    status = "قابل تأیید نیست"
+                if status == "عضو است":
+                    status = "عضو"
                 with self.db() as conn:
                     conn.execute("INSERT OR REPLACE INTO watch_membership VALUES (?, ?, ?, ?)",
                                  (uid, gid, status, utc_now()))

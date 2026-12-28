@@ -1120,7 +1120,8 @@ ADMIN_MENU = ReplyKeyboardMarkup(
 WATCH_MENU = ReplyKeyboardMarkup(
     [
         ["📥 ارسال اکسل آیدی‌ها", "🎯 انتخاب گروه‌ها"],
-        ["🔍 بررسی عضویت", "📄 گزارش اکسل"],
+        ["🔍 بررسی عضویت", "🔎 بررسی یک آیدی"],
+        ["📄 گزارش اکسل"],
         ["👥 گروه‌ها", "⏹ توقف ثبت"],
         ["🗂 پاک‌سازی مستند", "↩️ لغو"],
         ["بازگشت به منوی اصلی"],
@@ -1157,6 +1158,9 @@ async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return
 
     watch_prompts = {
+        "🔎 بررسی یک آیدی": (
+            "single", "آیدی عددی کاربر را بفرست."
+        ),
         "🎯 انتخاب گروه‌ها": (
             "groups", "آیدی ۱ تا ۳ گروه را با فاصله بفرست. برای دیدن آیدی‌ها دکمهٔ «گروه‌ها» را بزن."
         ),
@@ -1209,8 +1213,8 @@ async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     watch_input = context.user_data.pop("watch_input", None)
     if watch_input and text:
         context.args = text.split()
-        handler = watch.select_groups if watch_input == "groups" else watch.purge
-        await handler(update, context)
+        handlers = {"groups": watch.select_groups, "purge": watch.purge, "single": watch.check_user}
+        await handlers[watch_input](update, context)
         return
 
     action = context.user_data.get("word_action")
