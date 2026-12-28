@@ -1173,7 +1173,7 @@ async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     if text == "📥 ارسال اکسل آیدی‌ها":
         context.user_data.pop("word_action", None)
         context.user_data.pop("watch_input", None)
-        await message.reply_text("فایل اکسل با پسوند xlsx و ستون user_id را همین‌جا به‌صورت فایل بفرست.")
+        await message.reply_text("فایل اکسل خود را (xlsx) بفرستید")
         return
     if text == "➕ افزودن کلمهٔ حساس":
         context.user_data.pop("watch_input", None)
