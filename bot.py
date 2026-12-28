@@ -1120,8 +1120,10 @@ ADMIN_MENU = ReplyKeyboardMarkup(
 WATCH_MENU = ReplyKeyboardMarkup(
     [
         ["📥 ارسال اکسل آیدی‌ها", "🎯 انتخاب گروه‌ها"],
-        ["🔍 بررسی عضویت", "🔎 بررسی یک آیدی"],
-        ["📄 گزارش اکسل"],
+        ["🔍 بررسی عضویت", "🔎 بررسی عضویت و شروع ثبت"],
+        ["📋 نتیجه بررسی یوزرهای وارد شده"],
+        ["➖ توقف ثبت پیام‌های یک آیدی"],
+        ["📄 اکسل همهٔ گروه‌ها", "📁 اکسل یک گروه"],
         ["👥 گروه‌ها", "⏹ توقف ثبت"],
         ["🗂 پاک‌سازی مستند", "↩️ لغو"],
         ["بازگشت به منوی اصلی"],
@@ -1158,8 +1160,17 @@ async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return
 
     watch_prompts = {
+        "🔎 بررسی عضویت و شروع ثبت": (
+            "single", "آیدی کاربر را بفرست تا عضویتش بررسی و ثبت پیام‌های تازه‌اش فعال شود."
+        ),
         "🔎 بررسی یک آیدی": (
-            "single", "آیدی عددی کاربر را بفرست."
+            "single", "آیدی کاربر را بفرست تا عضویتش بررسی و ثبت پیام‌های تازه‌اش فعال شود."
+        ),
+        "➕ شروع ثبت پیام‌های یک آیدی": (
+            "enable", "آیدی عددی کاربری را بفرست که می‌خواهی پیام‌های تازه‌اش در گروه‌های فعال ثبت شوند."
+        ),
+        "➖ توقف ثبت پیام‌های یک آیدی": (
+            "disable", "آیدی عددی کاربری را بفرست که می‌خواهی ثبت پیام‌های تازه‌اش متوقف شود."
         ),
         "🎯 انتخاب گروه‌ها": (
             "groups", "آیدی ۱ تا ۳ گروه را با فاصله بفرست. برای دیدن آیدی‌ها دکمهٔ «گروه‌ها» را بزن."
@@ -1196,6 +1207,11 @@ async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         "📋 گزارش‌های اخیر": show_logs,
         "🔍 بررسی عضویت": watch.scan,
         "📄 گزارش اکسل": watch.report,
+        "📄 اکسل همهٔ گروه‌ها": watch.report,
+        "📁 اکسل یک گروه": watch.pick_report_group,
+        "📋 نتیجه بررسی یوزرهای وارد شده": watch.scan_status,
+        "⏳ وضعیت بررسی گروه‌ها": watch.scan_status,
+        "⏳ پیشرفت بررسی عضویت": watch.scan_status,
         "⏹ توقف ثبت": watch.stop_group,
     }
     if text in menu_actions:
@@ -1213,7 +1229,12 @@ async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     watch_input = context.user_data.pop("watch_input", None)
     if watch_input and text:
         context.args = text.split()
-        handlers = {"groups": watch.select_groups, "purge": watch.purge, "single": watch.check_user}
+        handlers = {
+            "groups": watch.select_groups, "purge": watch.purge,
+            "single": partial(watch.check_user, start_watch=True),
+            "enable": partial(watch.set_user_watch, enabled=True),
+            "disable": partial(watch.set_user_watch, enabled=False),
+        }
         await handlers[watch_input](update, context)
         return
 
