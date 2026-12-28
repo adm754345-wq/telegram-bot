@@ -5,6 +5,7 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 from io import BytesIO
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1109,7 +1110,20 @@ ADMIN_MENU = ReplyKeyboardMarkup(
     [
         ["➕ افزودن کلمهٔ حساس", "➖ حذف کلمهٔ حساس"],
         ["📝 فهرست کلمات حساس", "👥 گروه‌ها"],
-        ["📋 گزارش‌های اخیر", "↩️ لغو"],
+        ["📋 گزارش‌های اخیر", "📊 فهرست تحت نظر"],
+        ["↩️ لغو"],
+    ],
+    resize_keyboard=True,
+)
+
+
+WATCH_MENU = ReplyKeyboardMarkup(
+    [
+        ["📥 ارسال اکسل آیدی‌ها", "🎯 انتخاب گروه‌ها"],
+        ["🔍 بررسی عضویت", "📄 گزارش اکسل"],
+        ["👥 گروه‌ها", "⏹ توقف ثبت"],
+        ["🗂 پاک‌سازی مستند", "↩️ لغو"],
+        ["بازگشت به منوی اصلی"],
     ],
     resize_keyboard=True,
 )
@@ -1123,20 +1137,51 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     context.user_data.pop("word_action", None)
+    context.user_data.pop("watch_input", None)
     await update.message.reply_text(
         "🛡 پنل مدیریت نگهبان گروه\nاز دکمه‌های پایین استفاده کن.",
         reply_markup=ADMIN_MENU,
     )
 
 
-async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, *, watch):
     message = update.message
     text = message.text.strip()
+    if text == "📊 فهرست تحت نظر":
+        context.user_data.pop("word_action", None)
+        context.user_data.pop("watch_input", None)
+        await message.reply_text("📊 پنل فهرست تحت نظر", reply_markup=WATCH_MENU)
+        return
+    if text == "بازگشت به منوی اصلی":
+        await start(update, context)
+        return
+
+    watch_prompts = {
+        "🎯 انتخاب گروه‌ها": (
+            "groups", "آیدی ۱ تا ۳ گروه را با فاصله بفرست. برای دیدن آیدی‌ها دکمهٔ «گروه‌ها» را بزن."
+        ),
+        "🗂 پاک‌سازی مستند": (
+            "purge", "اول آیدی عددی کاربر و بعد آیدی گروه را با یک فاصله بفرست. قبل از حذف، تأیید می‌گیرم."
+        ),
+    }
+    if text in watch_prompts:
+        action, prompt = watch_prompts[text]
+        context.user_data.pop("word_action", None)
+        context.user_data["watch_input"] = action
+        await message.reply_text(prompt)
+        return
+    if text == "📥 ارسال اکسل آیدی‌ها":
+        context.user_data.pop("word_action", None)
+        context.user_data.pop("watch_input", None)
+        await message.reply_text("فایل اکسل با پسوند xlsx و ستون user_id را همین‌جا به‌صورت فایل بفرست.")
+        return
     if text == "➕ افزودن کلمهٔ حساس":
+        context.user_data.pop("watch_input", None)
         context.user_data["word_action"] = "add"
         await message.reply_text("چه کلمه یا عبارتی اضافه کنم؟")
         return
     if text == "➖ حذف کلمهٔ حساس":
+        context.user_data.pop("watch_input", None)
         context.user_data["word_action"] = "delete"
         await message.reply_text("کدام کلمه یا عبارت را حذف کنم؟")
         return
@@ -1145,15 +1190,27 @@ async def handle_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📝 فهرست کلمات حساس": list_words,
         "👥 گروه‌ها": list_groups,
         "📋 گزارش‌های اخیر": show_logs,
+        "🔍 بررسی عضویت": watch.scan,
+        "📄 گزارش اکسل": watch.report,
+        "⏹ توقف ثبت": watch.stop_group,
     }
     if text in menu_actions:
         context.user_data.pop("word_action", None)
+        context.user_data.pop("watch_input", None)
         context.args = []
         await menu_actions[text](update, context)
         return
     if text == "↩️ لغو":
         context.user_data.pop("word_action", None)
-        await message.reply_text("عملیات لغو شد.")
+        context.user_data.pop("watch_input", None)
+        await message.reply_text("ورود اطلاعات لغو شد.")
+        return
+
+    watch_input = context.user_data.pop("watch_input", None)
+    if watch_input and text:
+        context.args = text.split()
+        handler = watch.select_groups if watch_input == "groups" else watch.purge
+        await handler(update, context)
         return
 
     action = context.user_data.get("word_action")
@@ -1362,7 +1419,7 @@ def main():
     app.add_handler(CommandHandler("logs", show_logs))
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & filters.User(user_id=ADMIN_ID) & filters.TEXT & ~filters.COMMAND,
-        handle_admin_menu,
+        partial(handle_admin_menu, watch=watch),
     ))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND, check_message))
     app.add_handler(CallbackQueryHandler(button_handler))
