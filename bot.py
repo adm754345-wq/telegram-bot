@@ -8,7 +8,9 @@ from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import google.generativeai as genai
+from google import genai
+from google.genai import types
+from watch_admin import WatchAdmin
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.error import RetryAfter
 from telegram.ext import (
@@ -29,10 +31,10 @@ ADMIN_ID = int(os.getenv("ADMIN_ID"))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 # ============================================
 
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel("gemini-1.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=12000))
 
-DB_FILE = Path("bot.db")
+DB_FILE = Path(os.getenv("BOT_DB_PATH", "bot.db"))
 IRAN_TZ = ZoneInfo("Asia/Tehran")
 
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -995,11 +997,10 @@ NO
 {text}
 """
     try:
-        response = model.generate_content(prompt)
-        answer = response.text.strip().upper()
-        return "YES" in answer
+        response = await client.aio.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+        return (response.text or "").strip().upper() == "YES"
     except Exception as e:
-        logging.error(f"خطا در جمینای: {e}")
+        logging.error("خطا در جمینای: %s", type(e).__name__)
         return False
 
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1324,7 +1325,10 @@ async def send_log_details(message, logs):
             f"⚙️ روش تشخیص: {source}\n\n"
             f"📝 متن پیام:\n"
         )
-        buttons = [[InlineKeyboardButton("🗑 حذف پیام", callback_data=f"delete_{mid}_{gid}")]]
+        buttons = [[
+            InlineKeyboardButton("✅ نادیده گرفتن", callback_data=f"ignore_{mid}_{gid}"),
+            InlineKeyboardButton("🗑 حذف پیام", callback_data=f"delete_{mid}_{gid}"),
+        ]]
         if uid is not None:
             buttons[0].append(
                 InlineKeyboardButton("🚫 مسدود کردن عضو", callback_data=f"ban_{uid}_{gid}")
@@ -1343,8 +1347,12 @@ async def send_log_details(message, logs):
 
 
 def main():
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     init_db()
+    watch = WatchAdmin(DB_FILE, ADMIN_ID)
+    watch.init()
     app = Application.builder().token(BOT_TOKEN).build()
+    watch.register(app)
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("addword", add_word))
